@@ -1,44 +1,132 @@
-'use strict';
-
+const nodemailer = require('nodemailer');
 const env = require('../config/env');
 
-/**
- * Minimal Resend (https://resend.com) email sender.
- *
- * Resend was chosen because it has a generous free tier (3,000 emails/mo,
- * 100/day), a simple HTTP API (no SMTP setup), and first-class support for
- * both Arabic (UTF-8 HTML) and plain transactional email — a good fit for
- * a student-run club with no budget.
- *
- * In development, or if RESEND_API_KEY is not set, emails are logged to
- * the console instead of sent — so the rest of the auth flow (registration,
- * password reset) can be built and tested without an email account yet,
- * exactly as scoped for this phase.
- */
-async function sendEmail({ to, subject, html }) {
-  if (!env.RESEND_API_KEY) {
-    console.log('--- [DEV EMAIL — not sent, RESEND_API_KEY not set] ---');
-    console.log('To:', to);
-    console.log('Subject:', subject);
-    console.log(html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-    console.log('-------------------------------------------------------');
-    return { dev: true };
-  }
+let transporter = null;
 
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${env.RESEND_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ from: env.EMAIL_FROM, to, subject, html }),
+function getTransporter() {
+  if (!transporter) {
+    transporter = nodemailer.createTransport({
+      host: 'smtp.gmail.com',
+      port: 465,
+      secure: true, // SSL
+      auth: {
+        user: env.EMAIL_USER,
+        pass: env.EMAIL_PASS,
+      },
+      connectionTimeout: 5000,
+      greetingTimeout: 5000,
+      socketTimeout: 5000,
+    });
+  }
+  return transporter;
+}
+
+function normalizeAttachments(attachments = []) {
+  return attachments
+    .filter((attachment) => attachment && attachment.filename && attachment.content)
+    .map((attachment) => ({
+      filename: attachment.filename,
+      content: attachment.content,
+      contentType: attachment.contentType,
+    }));
+}
+
+function brevoAttachments(attachments = []) {
+  return normalizeAttachments(attachments).map((attachment) => ({
+    name: attachment.filename,
+    content: Buffer.isBuffer(attachment.content)
+      ? attachment.content.toString('base64')
+      : Buffer.from(String(attachment.content)).toString('base64'),
+  }));
+}
+
+async function sendViaBrevo({ to, subject, html, attachments }) {
+  const controller = new AbortController();
+  const abortTimer = setTimeout(() => controller.abort(), env.EMAIL_SEND_TIMEOUT_MS);
+  try {
+    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'api-key': env.BREVO_API_KEY,
+      },
+      body: JSON.stringify({
+        sender: { name: env.EMAIL_FROM_NAME, email: env.EMAIL_FROM || env.EMAIL_USER },
+        to: [{ email: to }],
+        subject,
+        htmlContent: html,
+        attachment: brevoAttachments(attachments),
+      }),
+      signal: controller.signal,
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data?.message || `Brevo API returned HTTP ${response.status}`);
+    }
+    return { success: true, messageId: data.messageId };
+  } finally {
+    clearTimeout(abortTimer);
+  }
+}
+
+async function sendViaGmailSmtp({ to, subject, html, attachments }) {
+  const info = await getTransporter().sendMail({
+    from: env.EMAIL_FROM || env.EMAIL_USER,
+    to,
+    subject,
+    html,
+    attachments: normalizeAttachments(attachments),
   });
+  return { success: true, messageId: info.messageId };
+}
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Resend API error (${res.status}): ${body}`);
+function logDevEmail({ to, subject, html, attachments }) {
+  console.log('--- [DEV EMAIL — not sent, no email transport configured] ---');
+  console.log('To:', to);
+  console.log('Subject:', subject);
+  console.log('Attachments:', normalizeAttachments(attachments).map((attachment) => attachment.filename).join(', ') || 'none');
+  console.log(html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+  console.log('---------------------------------------------------------');
+  return { dev: true, success: true };
+}
+
+/**
+ * Returns a structured result in all cases and never lets a mail transport
+ * delay a user-facing request indefinitely. SMTP has 5-second connection,
+ * greeting and socket limits; a final application-level deadline is retained
+ * for every provider.
+ */
+function settleWithTimeout(attempt, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ success: false, error: 'timeout' }), timeoutMs);
+    Promise.resolve(attempt)
+      .then((result) => finish(result))
+      .catch((error) => {
+        console.error('Email transport failed:', error.message);
+        finish({ success: false, error: error.message });
+      });
+  });
+}
+
+async function sendEmail({ to, subject, html, attachments = [] }) {
+  if (!env.BREVO_API_KEY && !(env.EMAIL_USER && env.EMAIL_PASS)) {
+    return logDevEmail({ to, subject, html, attachments });
   }
-  return res.json();
+
+  const attempt = env.BREVO_API_KEY
+    ? sendViaBrevo({ to, subject, html, attachments })
+    : sendViaGmailSmtp({ to, subject, html, attachments });
+
+  return settleWithTimeout(attempt, env.EMAIL_SEND_TIMEOUT_MS);
 }
 
 module.exports = { sendEmail };

@@ -10,7 +10,12 @@ const { validationResult } = require('express-validator');
 function handleValidation(req, res, next) {
   const result = validationResult(req);
   if (!result.isEmpty()) {
-    return res.status(400).json({ error: 'بيانات غير صالحة', details: result.array().map((e) => e.msg) });
+    const details = result.array().map((e) => e.msg);
+    const universityEmailMessage = 'الموقع متاح فقط لطلاب الجامعة العربية المفتوحة بالبريد الجامعي الرسمي';
+    if (details.includes(universityEmailMessage)) {
+      return res.status(400).json({ error: universityEmailMessage });
+    }
+    return res.status(400).json({ error: 'بيانات غير صالحة', details });
   }
   return next();
 }
@@ -22,6 +27,14 @@ function handleValidation(req, res, next) {
  */
 function errorHandler(err, req, res, next) { // eslint-disable-line no-unused-vars
   console.error('Unhandled error:', err);
+  const databaseError = Boolean(err && (err.code === 'ECONNREFUSED' || err.code === 'ENOTFOUND' || err.code === '57P01' || /^08/.test(String(err.code || ''))));
+  const browserPage = req.method === 'GET' && !req.path.startsWith('/api') && (req.headers.accept || '').includes('text/html');
+  if (databaseError && browserPage && res.app.locals.maintenancePage) {
+    return res.status(503).sendFile(res.app.locals.maintenancePage);
+  }
+  if (databaseError && req.path.startsWith('/api')) {
+    return res.status(503).json({ error: 'الخدمة غير متاحة مؤقتًا بسبب مشكلة في قاعدة البيانات' });
+  }
 
   // Postgres unique_violation (duplicate email etc.) surfaced generically
   if (err && err.code === '23505') {

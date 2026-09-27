@@ -103,7 +103,9 @@ async function register(req, res, next) {
         <h2>أهلًا ${user.first_name}!</h2>
         <p>تم إنشاء حسابك بنجاح في منصة نادي الأمن السيبراني - الجامعة العربية المفتوحة (فرع الرياض).</p>
       </div>`,
-    }).catch((err) => console.error('Failed to send welcome email:', err.message));
+    }).then((result) => {
+      if (!result.success) console.error('Failed to send welcome email:', result.error);
+    });
 
     return res.status(201).json({ user: publicUser(user) });
   } catch (err) {
@@ -274,6 +276,15 @@ async function changePassword(req, res, next) {
 async function forgotPassword(req, res, next) {
   try {
     const normalizedEmail = String(req.body.email).trim().toLowerCase();
+
+    // Reject non-university domains outright — this check doesn't leak
+    // whether an account exists (a non-AOU address never has one), so it's
+    // safe to return before the generic-response branch below.
+    const emailError = validateUniversityEmail(normalizedEmail);
+    if (emailError) {
+      return res.status(400).json({ error: emailError });
+    }
+
     const user = await usersRepo.findByEmail(normalizedEmail);
 
     // Always respond identically whether or not the email exists —
@@ -285,16 +296,25 @@ async function forgotPassword(req, res, next) {
       await tokensRepo.storePasswordResetToken({ userId: user.id, tokenHash: hashToken(rawToken), ttlMinutes: 30 });
       const resetUrl = `${env.FRONTEND_URL}/reset-password.html?token=${rawToken}`;
 
-      sendEmail({
-        to: user.email,
-        subject: 'إعادة تعيين كلمة المرور - نادي الأمن السيبراني',
-        html: `<div dir="rtl" style="font-family: Tahoma, sans-serif;">
-          <p>مرحبًا ${user.first_name}،</p>
-          <p>اضغط على الرابط التالي لإعادة تعيين كلمة المرور (صالح لمدة 30 دقيقة):</p>
-          <p><a href="${resetUrl}">${resetUrl}</a></p>
-          <p>إذا لم تطلب ذلك، تجاهل هذه الرسالة.</p>
-        </div>`,
-      }).catch((err) => console.error('Failed to send reset email:', err.message));
+      // The reset token is saved before scheduling delivery, while the
+      // response itself remains independent from SMTP/API availability.
+      // This guarantees that the client exits its busy state immediately.
+      setImmediate(() => {
+        sendEmail({
+          to: user.email,
+          subject: 'إعادة تعيين كلمة المرور - نادي الأمن السيبراني',
+          html: `<div dir="rtl" style="font-family: Tahoma, sans-serif;">
+            <p>مرحبًا ${user.first_name}،</p>
+            <p>اضغط على الرابط التالي لإعادة تعيين كلمة المرور (صالح لمدة 30 دقيقة):</p>
+            <p><a href="${resetUrl}">${resetUrl}</a></p>
+            <p>إذا لم تطلب ذلك، تجاهل هذه الرسالة.</p>
+          </div>`,
+        }).then((emailResult) => {
+          if (!emailResult.success) console.error('Failed to send reset email:', emailResult.error);
+        }).catch((emailError) => {
+          console.error('Reset email delivery task failed:', emailError.message);
+        });
+      });
 
       await recordAudit({ actorId: user.id, action: 'user.request_password_reset', entityType: 'user', entityId: user.id, req });
     }
